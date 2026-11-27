@@ -192,7 +192,7 @@ export function credentialSecrets(file = "src/pipeline.ts") {
 		const host = /\bhost\s*:\s*["'`]([^"'`]+)["'`]/.exec(match[0])?.[1];
 		found.set(match[1], [...(found.get(match[1]) ?? []), ...(host ? [host] : [])]);
 	}
-	return [...found].filter(([name]) => name !== "SOURCE_SECRET").map(([name, hosts]) => ({ name, hosts }));
+	return [...found].map(([name, hosts]) => ({ name, hosts }));
 }
 
 // Checks a GitHub repository name with `gh` if it is logged in, or GitHub's public API.

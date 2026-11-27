@@ -32,7 +32,6 @@ You need:
    - Checks the name on GitHub before deploying (with `gh` if you are logged in). A private repository can look missing without a login, so it asks before going on.
    - Saves the repository in `wrangler.jsonc`.
    - Deploys your pipeline as a Worker and a Workflow named after your project, such as `my-ci`.
-   - Creates the `SOURCE_SECRET` secret. Your pipeline uses it to sign the links that runners download your code from.
    - Offers to set the secrets that `credentials` in `src/pipeline.ts` use. Values are typed without being shown and go straight to Cloudflare.
    - Checks that the Cloudflare GitHub app can reach the repository. If it cannot, it tells you how to fix it.
    - Prints the command for your first run.
@@ -126,7 +125,7 @@ To test a different repository, run `npm run setup` again and enter it. One pipe
 ## Good to know
 
 - **Runners start clean.** Each step runs in a new Linux container from the `workflows/node` image: Node.js 24, npm, pnpm and yarn (through corepack), Bun, git, curl, jq, and build-essential. Install other tools with `apt-get update && apt-get install -y <package>` at the start of a command. To use another image, set `image` on a step.
-- **Your code arrives without Git history.** Runners cannot clone from GitHub yet, so your pipeline downloads the commit for them through a signed link. Commands that need `.git`, such as `git log`, do not work.
+- **Your code arrives as a shallow clone.** Runners fetch only the commit being tested (`--depth 1`) through the scm binding, so `git log` shows one commit.
 - **Logs keep the last 16 KiB of each step.** Checks show the last 60 lines.
 - **Environment variables are not secret.** Values in `env` can appear in logs. Do not put tokens there: use `credentials`.
 - **The dashboard shows each step as succeeded, even when its command failed**, because the pipeline handles failures itself. The checks, the summary, and the run's final status are correct.
@@ -137,7 +136,7 @@ To test a different repository, run `npm run setup` again and enter it. One pipe
 ```
 src/pipeline.ts   your pipeline: the only file you need to edit
 src/index.ts      wiring: checks, summary, comment, and the Workflow class
-src/github.ts     GitHub helpers and the signed code download
+src/github.ts     GitHub helpers and the clone command
 src/scm.d.ts      types for the scm binding and step.runner()
 scripts/          npm run setup, deploy, ci, and logs
 wrangler.jsonc    the Worker, the Workflow, and the scm binding (filled in by setup)

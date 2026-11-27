@@ -9,8 +9,6 @@
 	// `npm run setup` fills in these values. You do not need to edit them.
 	"vars": {
 		"GITHUB_REPO": "<OWNER>/<REPO>",
-		// Your Worker's workers.dev URL. Runners download your code from it.
-		"SOURCE_ORIGIN": "https://<WORKER_NAME>.<SUBDOMAIN>.workers.dev",
 		// Used for links to runs in the Cloudflare dashboard.
 		"ACCOUNT_ID": ""
 	},

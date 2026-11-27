@@ -9,14 +9,12 @@ import {
 	type WorkflowStepConfig,
 } from "cloudflare:workers";
 import {
-	DOWNLOAD_SOURCE,
+	cloneCommand,
 	commentOnPullRequest,
 	pullRequestHead,
 	readFiles,
 	repositoryStatus,
 	resolveRef,
-	serveSource,
-	sourceUrl,
 	writeCheck,
 } from "./github";
 import pipeline from "./pipeline";
@@ -184,7 +182,7 @@ function credentialProblem(credentials: Credential[], env: Env) {
 		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(String(item.secret ?? ""))) {
 			return `\`${item.secret}\` is not a secret name. Use letters, numbers, and "_", such as NPM_TOKEN.`;
 		}
-		if (["SOURCE_SECRET", "GITHUB_REPO", "SOURCE_ORIGIN", "ACCOUNT_ID"].includes(item.secret)) {
+		if (["GITHUB_REPO", "ACCOUNT_ID"].includes(item.secret)) {
 			return `${item.secret} is used by the pipeline itself. Store the credential in its own secret.`;
 		}
 		const value = (env as unknown as Record<string, unknown>)[item.secret];
@@ -272,7 +270,6 @@ class Run implements Ci {
 	readonly open = new Set<string>();
 	readonly names = new Set<string>();
 	private downloads = new Map<string, Promise<{ repo: RunnerOutput; deps: RunnerOutput }>>();
-	private sourceLink?: Promise<string>;
 	installCached: boolean | null = null;
 	// Final state of checks that finished within seconds of starting, to write again at the end of the run.
 	readonly rewrite = new Map<string, ScmCheckUpdate>();
@@ -404,13 +401,6 @@ class Run implements Ci {
 		};
 	}
 
-	private link() {
-		this.sourceLink ??= this.step.do("sign source URL", { sensitive: "output" }, () =>
-			sourceUrl(this.env, this.sha),
-		);
-		return this.sourceLink;
-	}
-
 	async install(project: NodeProject, options: Partial<CheckOptions> = {}): Promise<Workspace> {
 		const cwd = project.dir === "." ? "repo" : `repo/${project.dir}`;
 		const { cache: cacheOption, ...rest } = options;
@@ -423,16 +413,15 @@ class Run implements Ci {
 		}
 
 		if (cached === false) {
-			// One runner downloads the code and installs into it. Nothing is reused between runs.
+			// Installs into the downloaded code. Nothing is reused between runs.
+			const { repo } = await this.download(project.dir, options.image);
 			const result = await this.check("install", {
 				...defaults,
 				...rest,
-				cwd: ".",
-				command:
-					`${DOWNLOAD_SOURCE} && rm source.tgz && mkdir -p .corepack && cd ${cwd} && ` +
-					(options.command ?? project.install),
+				cwd,
+				inputs: [repo, ...(options.inputs ?? [])],
+				command: options.command ?? project.install,
 				outputs: { repo: "repo", corepack: ".corepack", ...options.outputs },
-				env: { SOURCE_URL: await this.link(), ...options.env },
 			});
 			this.installCached = false;
 			if (!result.passed) {
@@ -481,7 +470,7 @@ class Run implements Ci {
 				const from = dir === "." ? "repo" : `repo/${dir}`;
 				const files = ["package.json", ...Object.keys(LOCKFILES), ...INSTALL_FILES].join(" ");
 				const command = [
-					`cd /workspace && ${DOWNLOAD_SOURCE} && rm source.tgz && mkdir -p deps/node_modules`,
+					`cd /workspace && ${cloneCommand(this.repo, this.sha)} && mkdir -p deps/node_modules`,
 					`cd ${from}`,
 					`for file in ${files}; do if [ -f "$file" ]; then cp "$file" /workspace/deps/; fi; done`,
 					`for folder in ${INSTALL_DIRS.join(" ")}; do if [ -d "$folder" ]; then mkdir -p "/workspace/deps/$folder" && cp -R "$folder/." "/workspace/deps/$folder/"; fi; done`,
@@ -489,7 +478,7 @@ class Run implements Ci {
 				const result = await this.runner(
 					this.downloads.size ? `download code (${dir})` : "download code",
 					{ retries: { limit: 3, delay: "5 seconds" }, timeout: "10 minutes" },
-					{ image, command, outputs: { repo: "repo", deps: "deps" }, env: { SOURCE_URL: await this.link() } },
+					{ image, command, outputs: { repo: "repo", deps: "deps" }, globalOutbound: await this.env.REPO.outbound() },
 				).catch((error) => {
 					throw new PipelineError(`Could not download the code: ${String(error).slice(0, 500)}`);
 				});
@@ -791,11 +780,10 @@ export default {
 					repo: env.GITHUB_REPO,
 					github: String(error).includes("repository_not_installed") ? 404 : 0,
 					error: String(error).includes("repository_not_installed") ? "not_installed" : String(error),
-					secret: Boolean(env.SOURCE_SECRET),
 				})),
 			);
 		}
-		return serveSource(request, env);
+		return new Response("Not found", { status: 404 });
 	},
 } satisfies ExportedHandler<Env>;
 

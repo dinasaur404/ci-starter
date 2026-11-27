@@ -37,8 +37,6 @@ interface Env {
 	REPO: ScmRepository;
 	CI_WORKFLOW: Workflow;
 	GITHUB_REPO: string;
-	SOURCE_ORIGIN: string;
-	SOURCE_SECRET: string;
 	// Set by `npm run setup`. Used for links to runs in the Cloudflare dashboard.
 	ACCOUNT_ID: string;
 }
