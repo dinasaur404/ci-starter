@@ -5,8 +5,9 @@ const GITHUB_HEADERS = { "user-agent": "cloudflare-ci-starter" };
 
 // Fetches one commit into ./repo. Run it with the scm binding's outbound() as the runner's
 // globalOutbound, which adds the GitHub app's token to the request.
+// note: .git differs on every fetch, so keeping it would change every cache key that hashes the code
 export function cloneCommand(repo: string, sha: string) {
-	return `git init -q repo && git -C repo fetch -q --depth 1 https://github.com/${repo} ${sha} && git -C repo checkout -q FETCH_HEAD`;
+	return `git init -q repo && git -C repo fetch -q --depth 1 https://github.com/${repo} ${sha} && git -C repo checkout -q FETCH_HEAD && rm -rf repo/.git`;
 }
 
 // Get a new checkout in every step. Checkouts cannot be returned from a step.

@@ -125,7 +125,7 @@ To test a different repository, run `npm run setup` again and enter it. One pipe
 ## Good to know
 
 - **Runners start clean.** Each step runs in a new Linux container from the `workflows/node` image: Node.js 24, npm, pnpm and yarn (through corepack), Bun, git, curl, jq, and build-essential. Install other tools with `apt-get update && apt-get install -y <package>` at the start of a command. To use another image, set `image` on a step.
-- **Your code arrives as a shallow clone.** Runners fetch only the commit being tested (`--depth 1`) through the scm binding, so `git log` shows one commit.
+- **Your code arrives without Git history.** Runners fetch the commit through the scm binding, then remove `.git` so the same files always give the same cache key. Commands that need `.git`, such as `git log`, do not work.
 - **Logs keep the last 16 KiB of each step.** Checks show the last 60 lines.
 - **Environment variables are not secret.** Values in `env` can appear in logs. Do not put tokens there: use `credentials`.
 - **The dashboard shows each step as succeeded, even when its command failed**, because the pipeline handles failures itself. The checks, the summary, and the run's final status are correct.
