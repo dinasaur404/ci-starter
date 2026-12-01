@@ -10,19 +10,46 @@ export function cloneCommand(repo: string, sha: string) {
 	return `git init -q repo && git -C repo fetch -q --depth 1 https://github.com/${repo} ${sha} && git -C repo checkout -q FETCH_HEAD && rm -rf repo/.git`;
 }
 
-// Get a new checkout in every step. Checkouts cannot be returned from a step.
-export async function writeCheck(
-	env: Env,
-	sha: string,
-	name: string,
-	update: ScmCheckUpdate,
-) {
-	const commit = await env.REPO.checkout({ sha });
-	try {
-		return await commit.checks.write(name, update);
-	} finally {
-		commit[Symbol.dispose]();
+// One checkout of the commit, shared by every check write and file read in a run. Each checkout()
+// re-authorizes in SCM (~5 serial calls), so opening one per write cost ~1 s each.
+// note: a checkout is an RPC stub: it can't be a step's result and dies with the isolate, so when a
+// call fails with anything but SCM's own error (such as file_not_found), this reconnects once
+export class Commit {
+	#checkout?: Promise<ScmCheckout & Disposable>;
+
+	constructor(
+		readonly env: Env,
+		readonly sha: string,
+	) {}
+
+	async use<T>(fn: (checkout: ScmCheckout) => Promise<T>): Promise<T> {
+		try {
+			return await fn(await this.#open());
+		} catch (error) {
+			if (isScmError(error)) throw error;
+			this.dispose();
+			return fn(await this.#open());
+		}
 	}
+
+	dispose() {
+		const checkout = this.#checkout;
+		this.#checkout = undefined;
+		checkout?.then((c) => c[Symbol.dispose](), () => {});
+	}
+
+	#open() {
+		return (this.#checkout ??= this.env.REPO.checkout({ sha: this.sha }));
+	}
+}
+
+// SCM's RpcError puts JSON in the message, with the runtime sometimes adding an "RpcError:" prefix.
+function isScmError(error: unknown) {
+	return error instanceof Error && (error.name === "RpcError" || /^(RpcError: )?\{"message":/.test(error.message));
+}
+
+export function writeCheck(commit: Commit, name: string, update: ScmCheckUpdate) {
+	return commit.use((checkout) => checkout.checks.write(name, update));
 }
 
 export async function commentOnPullRequest(env: Env, mr: number, body: string) {
@@ -62,21 +89,11 @@ export async function resolveRef(env: Env, ref: string) {
 }
 
 // Reads files at a commit. Missing files are null.
-export async function readFiles(env: Env, sha: string, paths: string[]) {
-	const commit = await env.REPO.checkout({ sha });
-	try {
-		const files: Record<string, string | null> = {};
-		for (const path of paths) {
-			try {
-				files[path] = await commit.readFile({ path });
-			} catch {
-				files[path] = null;
-			}
-		}
-		return files;
-	} finally {
-		commit[Symbol.dispose]();
-	}
+export async function readFiles(commit: Commit, paths: string[]) {
+	const contents = await Promise.all(
+		paths.map((path) => commit.use((checkout) => checkout.readFile({ path })).catch(() => null)),
+	);
+	return Object.fromEntries(paths.map((path, i) => [path, contents[i]])) as Record<string, string | null>;
 }
 
 // Used by `npm run setup` to check that the Cloudflare GitHub app can reach the repository.
