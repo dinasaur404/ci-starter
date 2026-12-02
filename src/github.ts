@@ -1,28 +1,55 @@
 // GitHub helpers: checks, comments, pull request heads, file reads, and the
-// signed link that runners use to download your code. You do not need to edit this file.
+// command that runners use to fetch your code. You do not need to edit this file.
 
 const GITHUB_HEADERS = { "user-agent": "cloudflare-ci-starter" };
 
-// Downloads the commit from SOURCE_URL into ./repo.
-export const DOWNLOAD_SOURCE = [
-	`node -e 'fetch(process.env.SOURCE_URL).then(async (r) => { if (!r.ok) throw new Error("download failed: " + r.status); require("fs").writeFileSync("source.tgz", Buffer.from(await r.arrayBuffer())); })'`,
-	"mkdir repo",
-	"tar xzf source.tgz -C repo --strip-components=1",
-].join(" && ");
+// Fetches one commit into ./repo. Run it with the scm binding's outbound() as the runner's
+// globalOutbound, which adds the GitHub app's token to the request.
+// note: .git differs on every fetch, so keeping it would change every cache key that hashes the code
+export function cloneCommand(repo: string, sha: string) {
+	return `git init -q repo && git -C repo fetch -q --depth 1 https://github.com/${repo} ${sha} && git -C repo checkout -q FETCH_HEAD && rm -rf repo/.git`;
+}
 
-// Get a new checkout in every step. Checkouts cannot be returned from a step.
-export async function writeCheck(
-	env: Env,
-	sha: string,
-	name: string,
-	update: ScmCheckUpdate,
-) {
-	const commit = await env.REPO.checkout({ sha });
-	try {
-		return await commit.checks.write(name, update);
-	} finally {
-		commit[Symbol.dispose]();
+// One checkout of the commit, shared by every check write and file read in a run. Each checkout()
+// re-authorizes in SCM (~5 serial calls), so opening one per write cost ~1 s each.
+// note: a checkout is an RPC stub: it can't be a step's result and dies with the isolate, so when a
+// call fails with anything but SCM's own error (such as file_not_found), this reconnects once
+export class Commit {
+	#checkout?: Promise<ScmCheckout & Disposable>;
+
+	constructor(
+		readonly env: Env,
+		readonly sha: string,
+	) {}
+
+	async use<T>(fn: (checkout: ScmCheckout) => Promise<T>): Promise<T> {
+		try {
+			return await fn(await this.#open());
+		} catch (error) {
+			if (isScmError(error)) throw error;
+			this.dispose();
+			return fn(await this.#open());
+		}
 	}
+
+	dispose() {
+		const checkout = this.#checkout;
+		this.#checkout = undefined;
+		checkout?.then((c) => c[Symbol.dispose](), () => {});
+	}
+
+	#open() {
+		return (this.#checkout ??= this.env.REPO.checkout({ sha: this.sha }));
+	}
+}
+
+// SCM's RpcError puts JSON in the message, with the runtime sometimes adding an "RpcError:" prefix.
+function isScmError(error: unknown) {
+	return error instanceof Error && (error.name === "RpcError" || /^(RpcError: )?\{"message":/.test(error.message));
+}
+
+export function writeCheck(commit: Commit, name: string, update: ScmCheckUpdate) {
+	return commit.use((checkout) => checkout.checks.write(name, update));
 }
 
 export async function commentOnPullRequest(env: Env, mr: number, body: string) {
@@ -46,60 +73,6 @@ export async function pullRequestHead(env: Env, mr: number) {
 	return sha;
 }
 
-// The link stays valid long enough for install retries, which can take several minutes.
-export async function sourceUrl(env: Env, sha: string, minutes = 60) {
-	const expires = Math.floor(Date.now() / 1000) + minutes * 60;
-	const signature = await sign(env.SOURCE_SECRET, `${sha}:${expires}`);
-	return `${env.SOURCE_ORIGIN}/source/${sha}?expires=${expires}&signature=${signature}`;
-}
-
-// Serves one commit's code to a runner, if the URL's signature is valid.
-export async function serveSource(request: Request, env: Env) {
-	const url = new URL(request.url);
-	const [, route, sha] = url.pathname.split("/");
-	const expires = Number(url.searchParams.get("expires"));
-	const signature = url.searchParams.get("signature") ?? "";
-
-	if (route !== "source" || !/^[0-9a-f]{40}$/.test(sha ?? "")) {
-		return new Response("Not found", { status: 404 });
-	}
-
-	const expected = await sign(env.SOURCE_SECRET, `${sha}:${expires}`);
-	const encoder = new TextEncoder();
-	const valid =
-		expires > Date.now() / 1000 &&
-		signature.length === expected.length &&
-		crypto.subtle.timingSafeEqual(
-			encoder.encode(signature),
-			encoder.encode(expected),
-		);
-	if (!valid) return new Response("Forbidden", { status: 403 });
-
-	const outbound = await env.REPO.outbound();
-	return outbound.fetch(
-		`https://api.github.com/repos/${env.GITHUB_REPO}/tarball/${sha}`,
-		{ headers: GITHUB_HEADERS },
-	);
-}
-
-async function sign(secret: string, message: string) {
-	const key = await crypto.subtle.importKey(
-		"raw",
-		new TextEncoder().encode(secret),
-		{ name: "HMAC", hash: "SHA-256" },
-		false,
-		["sign"],
-	);
-	const signature = await crypto.subtle.sign(
-		"HMAC",
-		key,
-		new TextEncoder().encode(message),
-	);
-	return [...new Uint8Array(signature)]
-		.map((byte) => byte.toString(16).padStart(2, "0"))
-		.join("");
-}
-
 // Resolves a branch, tag, or pull request ref (such as refs/pull/12/head) to a commit SHA.
 export async function resolveRef(env: Env, ref: string) {
 	const outbound = await env.REPO.outbound();
@@ -116,21 +89,11 @@ export async function resolveRef(env: Env, ref: string) {
 }
 
 // Reads files at a commit. Missing files are null.
-export async function readFiles(env: Env, sha: string, paths: string[]) {
-	const commit = await env.REPO.checkout({ sha });
-	try {
-		const files: Record<string, string | null> = {};
-		for (const path of paths) {
-			try {
-				files[path] = await commit.readFile({ path });
-			} catch {
-				files[path] = null;
-			}
-		}
-		return files;
-	} finally {
-		commit[Symbol.dispose]();
-	}
+export async function readFiles(commit: Commit, paths: string[]) {
+	const contents = await Promise.all(
+		paths.map((path) => commit.use((checkout) => checkout.readFile({ path })).catch(() => null)),
+	);
+	return Object.fromEntries(paths.map((path, i) => [path, contents[i]])) as Record<string, string | null>;
 }
 
 // Used by `npm run setup` to check that the Cloudflare GitHub app can reach the repository.
@@ -147,6 +110,5 @@ export async function repositoryStatus(env: Env) {
 		repo: env.GITHUB_REPO,
 		github: response.status,
 		defaultBranch: body.default_branch ?? null,
-		secret: Boolean(env.SOURCE_SECRET),
 	};
 }

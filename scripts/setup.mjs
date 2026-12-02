@@ -3,12 +3,10 @@
 //
 //   npm run setup                         asks for the repository
 //   npm run setup -- --repo owner/name    no questions
-//   npm run setup -- --new-secret         replaces SOURCE_SECRET
 //
 // It also offers to set the Worker secrets that `credentials` in
 // src/pipeline.ts use. Values are read without being shown, and are passed to
 // Wrangler on stdin. They are never printed or written to a file.
-import { randomBytes } from "node:crypto";
 import {
 	APP_HELP,
 	PLACEHOLDER_REPO,
@@ -95,31 +93,11 @@ writeConfig(text);
 
 // 3. Deploy
 step(3, "Deploy");
-let origin = await deploy();
-if (origin !== json.vars?.SOURCE_ORIGIN) {
-	text = setValue(text, "SOURCE_ORIGIN", origin);
-	writeConfig(text);
-	console.log(dim(`Saved SOURCE_ORIGIN = ${origin}. Deploying again with it.`));
-	origin = await deploy();
-}
+const origin = await deploy();
 
-// 4. SOURCE_SECRET
-if (!deployOnly) {
-	step(4, "Secret for code downloads");
-	const list = jsonFrom((await wrangler(["secret", "list", "--format", "json"])).stdout);
-	const exists = Array.isArray(list) && list.some((secret) => secret.name === "SOURCE_SECRET");
-	if (exists && !args["new-secret"]) {
-		console.log("SOURCE_SECRET is already set. To replace it, run `npm run setup -- --new-secret`.");
-	} else {
-		const put = await wrangler(["secret", "put", "SOURCE_SECRET"], { input: randomBytes(32).toString("hex") });
-		if (put.code !== 0) fail(`Could not set SOURCE_SECRET:\n${put.output.trim()}`);
-		console.log("Created SOURCE_SECRET. Your pipeline uses it to sign the links that runners download your code from.");
-	}
-}
-
-// 5. Secrets that `credentials` in src/pipeline.ts use
+// 4. Secrets that `credentials` in src/pipeline.ts use
 const wanted = credentialSecrets();
-let number = deployOnly ? 4 : 5;
+let number = 4;
 if (wanted.length) {
 	step(number++, "Secrets for credentials in src/pipeline.ts");
 	const list = jsonFrom((await wrangler(["secret", "list", "--format", "json"])).stdout);
@@ -149,9 +127,9 @@ if (wanted.length) {
 	}
 }
 
-// 6. Check the GitHub app can reach the repository
+// 5. Check the GitHub app can reach the repository
 step(number, "Check access to GitHub");
-const health = await waitForHealth(origin, !deployOnly);
+const health = await waitForHealth(origin);
 if (health.github !== 200) {
 	const why =
 		health.error === "not_installed"
@@ -163,7 +141,6 @@ if (health.github !== 200) {
 	console.error(`  Check the name. If it is right:\n\n${APP_HELP}\n\nThen run \`npm run setup\` again.`);
 	process.exit(1);
 }
-if (!health.secret) fail("SOURCE_SECRET is not set yet. Run `npm run setup` again in a minute.");
 console.log(`The Cloudflare GitHub app can reach ${repo}.`);
 
 const branch = health.defaultBranch ?? "main";
@@ -208,7 +185,7 @@ async function deploy() {
 	const url = result.output.match(/https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/)?.[0];
 	if (!url) {
 		fail(
-			"Deployed, but Wrangler did not print a workers.dev URL. Runners download your code from it.\n" +
+			"Deployed, but Wrangler did not print a workers.dev URL. Setup checks GitHub access through it.\n" +
 				"  In the Cloudflare dashboard, go to Workers & Pages, select your Worker, and turn on workers.dev\n" +
 				"  under Settings > Domains & Routes. If your account has no workers.dev subdomain yet, choose one\n" +
 				"  under Workers & Pages > Overview. Then run `npm run setup` again.",
@@ -217,7 +194,7 @@ async function deploy() {
 	return url;
 }
 
-async function waitForHealth(origin, needSecret) {
+async function waitForHealth(origin) {
 	let last = { github: 0, error: "no response" };
 	for (let attempt = 1; attempt <= 12; attempt++) {
 		try {
@@ -226,7 +203,7 @@ async function waitForHealth(origin, needSecret) {
 			// Right after a deploy, the previous version can still answer for a few seconds.
 			if (last.repo !== repo) {
 				last = { github: 0, error: "the new version is not live yet" };
-			} else if (last.github === 200 && (last.secret || !needSecret)) {
+			} else if (last.github === 200) {
 				return last;
 			} else if ([401, 403, 404].includes(last.github)) {
 				return last;

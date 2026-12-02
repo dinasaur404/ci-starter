@@ -9,14 +9,13 @@ import {
 	type WorkflowStepConfig,
 } from "cloudflare:workers";
 import {
-	DOWNLOAD_SOURCE,
+	Commit,
+	cloneCommand,
 	commentOnPullRequest,
 	pullRequestHead,
 	readFiles,
 	repositoryStatus,
 	resolveRef,
-	serveSource,
-	sourceUrl,
 	writeCheck,
 } from "./github";
 import pipeline from "./pipeline";
@@ -184,7 +183,7 @@ function credentialProblem(credentials: Credential[], env: Env) {
 		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(String(item.secret ?? ""))) {
 			return `\`${item.secret}\` is not a secret name. Use letters, numbers, and "_", such as NPM_TOKEN.`;
 		}
-		if (["SOURCE_SECRET", "GITHUB_REPO", "SOURCE_ORIGIN", "ACCOUNT_ID"].includes(item.secret)) {
+		if (["GITHUB_REPO", "ACCOUNT_ID"].includes(item.secret)) {
 			return `${item.secret} is used by the pipeline itself. Store the credential in its own secret.`;
 		}
 		const value = (env as unknown as Record<string, unknown>)[item.secret];
@@ -272,10 +271,17 @@ class Run implements Ci {
 	readonly open = new Set<string>();
 	readonly names = new Set<string>();
 	private downloads = new Map<string, Promise<{ repo: RunnerOutput; deps: RunnerOutput }>>();
-	private sourceLink?: Promise<string>;
 	installCached: boolean | null = null;
 	// Final state of checks that finished within seconds of starting, to write again at the end of the run.
-	readonly rewrite = new Map<string, ScmCheckUpdate>();
+	/** GitHub writes that nothing waits for. CI.run() waits for all of them before it finishes. */
+	readonly pending: Promise<unknown>[] = [];
+
+	/** Runs a GitHub write without waiting for it. A failure still fails the run, at the end. */
+	later<T>(write: Promise<T>): Promise<T> {
+		write.catch(() => {}); // note: handled at the end, in CI.run's Promise.all
+		this.pending.push(write);
+		return write;
+	}
 
 	constructor(
 		readonly env: Env,
@@ -284,6 +290,7 @@ class Run implements Ci {
 		readonly mr: number | undefined,
 		readonly detailsUrl: string,
 		private readonly outbound: (props: CredentialsProps) => Fetcher,
+		readonly commit: Commit,
 	) {
 		this.repo = env.GITHUB_REPO;
 	}
@@ -294,7 +301,7 @@ class Run implements Ci {
 
 	readFile(path: string) {
 		return this.step.do(`read ${path}`, async () => {
-			const files = await readFiles(this.env, this.sha, [path]);
+			const files = await readFiles(this.commit, [path]);
 			return files[path];
 		});
 	}
@@ -302,8 +309,10 @@ class Run implements Ci {
 	async node(options: { dir?: string } = {}): Promise<NodeProject> {
 		const dir = (options.dir ?? ".").replace(/^\.?\/+|\/+$/g, "") || ".";
 		const prefix = dir === "." ? "" : `${dir}/`;
+		// Start the download runner now: its container boots while the files are read through SCM.
+		this.download(dir).catch(() => {});
 		const found = await this.step.do("read package.json", async () => {
-			const files = await readFiles(this.env, this.sha, [
+			const files = await readFiles(this.commit, [
 				`${prefix}package.json`,
 				...Object.keys(LOCKFILES).map((name) => prefix + name),
 				`${prefix}pnpm-workspace.yaml`,
@@ -404,13 +413,6 @@ class Run implements Ci {
 		};
 	}
 
-	private link() {
-		this.sourceLink ??= this.step.do("sign source URL", { sensitive: "output" }, () =>
-			sourceUrl(this.env, this.sha),
-		);
-		return this.sourceLink;
-	}
-
 	async install(project: NodeProject, options: Partial<CheckOptions> = {}): Promise<Workspace> {
 		const cwd = project.dir === "." ? "repo" : `repo/${project.dir}`;
 		const { cache: cacheOption, ...rest } = options;
@@ -423,16 +425,15 @@ class Run implements Ci {
 		}
 
 		if (cached === false) {
-			// One runner downloads the code and installs into it. Nothing is reused between runs.
+			// Installs into the downloaded code. Nothing is reused between runs.
+			const { repo } = await this.download(project.dir, options.image);
 			const result = await this.check("install", {
 				...defaults,
 				...rest,
-				cwd: ".",
-				command:
-					`${DOWNLOAD_SOURCE} && rm source.tgz && mkdir -p .corepack && cd ${cwd} && ` +
-					(options.command ?? project.install),
+				cwd,
+				inputs: [repo, ...(options.inputs ?? [])],
+				command: options.command ?? project.install,
 				outputs: { repo: "repo", corepack: ".corepack", ...options.outputs },
-				env: { SOURCE_URL: await this.link(), ...options.env },
 			});
 			this.installCached = false;
 			if (!result.passed) {
@@ -481,7 +482,7 @@ class Run implements Ci {
 				const from = dir === "." ? "repo" : `repo/${dir}`;
 				const files = ["package.json", ...Object.keys(LOCKFILES), ...INSTALL_FILES].join(" ");
 				const command = [
-					`cd /workspace && ${DOWNLOAD_SOURCE} && rm source.tgz && mkdir -p deps/node_modules`,
+					`cd /workspace && ${cloneCommand(this.repo, this.sha)} && mkdir -p deps/node_modules`,
 					`cd ${from}`,
 					`for file in ${files}; do if [ -f "$file" ]; then cp "$file" /workspace/deps/; fi; done`,
 					`for folder in ${INSTALL_DIRS.join(" ")}; do if [ -d "$folder" ]; then mkdir -p "/workspace/deps/$folder" && cp -R "$folder/." "/workspace/deps/$folder/"; fi; done`,
@@ -489,7 +490,7 @@ class Run implements Ci {
 				const result = await this.runner(
 					this.downloads.size ? `download code (${dir})` : "download code",
 					{ retries: { limit: 3, delay: "5 seconds" }, timeout: "10 minutes" },
-					{ image, command, outputs: { repo: "repo", deps: "deps" }, env: { SOURCE_URL: await this.link() } },
+					{ image, command, outputs: { repo: "repo", deps: "deps" }, globalOutbound: await this.env.REPO.outbound() },
 				).catch((error) => {
 					throw new PipelineError(`Could not download the code: ${String(error).slice(0, 500)}`);
 				});
@@ -504,14 +505,17 @@ class Run implements Ci {
 		const check = this.claim(name);
 		const minutes = options.timeoutMinutes ?? 10;
 		const retries = options.retries ?? 0;
-		const startedAt = await this.step.do(`start ${check}`, async () => {
-			await writeCheck(this.env, this.sha, check, {
-				status: "in_progress",
-				title: `Running \`${options.command}\``,
-				detailsUrl: this.detailsUrl,
-			});
-			return Date.now();
-		});
+		const startedAt = await this.step.do(`clock ${check}`, async () => Date.now());
+		// The runner doesn't wait for this write; the finish write waits for it, so they land in order.
+		const started = this.later(
+			this.step.do(`start ${check}`, () =>
+				writeCheck(this.commit, check, {
+					status: "in_progress",
+					title: `Running \`${options.command}\``,
+					detailsUrl: this.detailsUrl,
+				}),
+			),
+		);
 		this.open.add(check);
 
 		const config: WorkflowStepConfig = {
@@ -604,37 +608,34 @@ class Run implements Ci {
 		const summary = problem
 			? `\`${options.command}\`\n\nThis step did not run. Fix its \`credentials\` in src/pipeline.ts: ${problem}`
 			: checkSummary(options.command, row, error, exitCode, hint(log) + attempts);
+		const seconds = await this.step.do(`time ${check}`, async () => Math.round((Date.now() - startedAt) / 1000));
+		row.seconds = seconds;
+		const completed: ScmCheckUpdate = {
+			status: "completed",
+			conclusion: row.result === "passed" ? "success" : "failure",
+			title: titleFor(row, exitCode, seconds),
+			summary: summary.slice(0, 60000),
+			detailsUrl: this.detailsUrl,
+		};
 		// Returns a short result, so `npm run logs` can show it. `describe` keeps
 		// only the first 1 KB of each step's output.
-		const finished = await this.step.do(`finish ${check}`, async () => {
-			const seconds = Math.round((Date.now() - startedAt) / 1000);
-			await writeCheck(this.env, this.sha, check, {
-				status: "completed",
-				conclusion: row.result === "passed" ? "success" : "failure",
-				title: titleFor(row, exitCode, seconds),
-				summary: summary.slice(0, 60000),
-				detailsUrl: this.detailsUrl,
-			});
-			return {
-				cached: row.cached,
-				result: row.result,
-				seconds,
-				exitCode,
-				why: row.detail.slice(0, 200),
-				tail: tail(log, 8).slice(-500),
-			};
-		});
-		row.seconds = finished.seconds;
+		const finished = started.then(() =>
+			this.step.do(`finish ${check}`, async () => {
+				await writeCheck(this.commit, check, completed);
+				return {
+					cached: row.cached,
+					result: row.result,
+					seconds,
+					exitCode,
+					why: row.detail.slice(0, 200),
+					tail: tail(log, 8).slice(-500),
+				};
+			}),
+		);
 		// Two writes a second apart can reach GitHub in either order, so the "Running" title could win.
-		if (row.cached || finished.seconds < 5) {
-			this.rewrite.set(check, {
-				status: "completed",
-				conclusion: row.result === "passed" ? "success" : "failure",
-				title: titleFor(row, exitCode, finished.seconds),
-				summary: summary.slice(0, 60000),
-				detailsUrl: this.detailsUrl,
-			});
-		}
+		this.later<unknown>(
+			row.cached || seconds < 5 ? finished.then(() => this.step.do(`confirm ${check}`, () => writeCheck(this.commit, check, completed))) : finished,
+		);
 		this.open.delete(check);
 		this.rows.push(row);
 		return {
@@ -649,15 +650,15 @@ class Run implements Ci {
 
 	async skip(name: string, reason: string) {
 		const check = this.claim(name);
-		await this.step.do(`skip ${check}`, () =>
-			writeCheck(this.env, this.sha, check, {
+		this.later(this.step.do(`skip ${check}`, () =>
+			writeCheck(this.commit, check, {
 				status: "completed",
 				conclusion: "neutral",
 				title: "Skipped",
 				summary: reason,
 				detailsUrl: this.detailsUrl,
 			}),
-		);
+		));
 		this.rows.push({ name: check, result: "skipped", seconds: null, detail: reason, tail: "" });
 	}
 
@@ -702,16 +703,15 @@ export class CI extends WorkflowEntrypoint<Env, Params> {
 			throw new Error('Pass a sha, an mr, or a ref, such as {"mr":12}');
 		});
 
-		const startedAt = await step.do(`start ${SUMMARY}`, async () => {
-			await writeCheck(this.env, sha, SUMMARY, {
-				status: "in_progress",
-				title: "Running",
-				detailsUrl,
-			});
-			return Date.now();
-		});
+		const commit = new Commit(this.env, sha);
+		const startedAt = await step.do(`clock ${SUMMARY}`, async () => Date.now());
+		// Nothing waits for this write except the summary's own finish write.
+		const summaryStarted = step.do(`start ${SUMMARY}`, () =>
+			writeCheck(commit, SUMMARY, { status: "in_progress", title: "Running", detailsUrl }),
+		);
+		summaryStarted.catch(() => {}); // note: awaited before the summary's finish write
 
-		const run = new Run(this.env, step, sha, mr, detailsUrl, (props) => this.ctx.exports.Credentials({ props }));
+		const run = new Run(this.env, step, sha, mr, detailsUrl, (props) => this.ctx.exports.Credentials({ props }), commit);
 		let failure = "";
 		try {
 			await pipeline(run);
@@ -723,20 +723,18 @@ export class CI extends WorkflowEntrypoint<Env, Params> {
 		}
 
 		for (const check of run.open) {
-			await step.do(`cancel ${check}`, () =>
-				writeCheck(this.env, sha, check, {
-					status: "completed",
-					conclusion: "cancelled",
-					title: "Did not finish",
-					summary: failure,
-					detailsUrl,
-				}),
+			run.later(
+				step.do(`cancel ${check}`, () =>
+					writeCheck(commit, check, {
+						status: "completed",
+						conclusion: "cancelled",
+						title: "Did not finish",
+						summary: failure,
+						detailsUrl,
+					}),
+				),
 			);
 		}
-
-		await Promise.all(
-			[...run.rewrite].map(([check, update]) => step.do(`confirm ${check}`, () => writeCheck(this.env, sha, check, update))),
-		);
 
 		const failed = run.rows.filter((row) => row.result !== "passed" && row.result !== "skipped");
 		const passed = !failure && failed.length === 0;
@@ -747,16 +745,23 @@ export class CI extends WorkflowEntrypoint<Env, Params> {
 				? `${ran} of ${ran} steps passed`
 				: `${failed.map((row) => row.name).join(", ")} failed`;
 
-		const summaryCheck = await step.do(`finish ${SUMMARY}`, async () => {
-			const seconds = Math.round((Date.now() - startedAt) / 1000);
-			return writeCheck(this.env, sha, SUMMARY, {
-				status: "completed",
-				conclusion: passed ? "success" : "failure",
-				title,
-				summary: runSummary(run, failure, seconds, event.instanceId, detailsUrl),
-				detailsUrl,
-			});
-		});
+		const seconds = await step.do(`time ${SUMMARY}`, async () => Math.round((Date.now() - startedAt) / 1000));
+		// The summary goes out alongside the checks' last writes; the run ends when all of them have landed.
+		const [summaryCheck] = await Promise.all([
+			summaryStarted.then(() =>
+				step.do(`finish ${SUMMARY}`, () =>
+					writeCheck(commit, SUMMARY, {
+						status: "completed",
+						conclusion: passed ? "success" : "failure",
+						title,
+						summary: runSummary(run, failure, seconds, event.instanceId, detailsUrl),
+						detailsUrl,
+					}),
+				),
+			),
+			...run.pending,
+		]);
+		commit.dispose();
 
 		if (mr) {
 			await step.do("comment on pull request", () =>
@@ -791,11 +796,10 @@ export default {
 					repo: env.GITHUB_REPO,
 					github: String(error).includes("repository_not_installed") ? 404 : 0,
 					error: String(error).includes("repository_not_installed") ? "not_installed" : String(error),
-					secret: Boolean(env.SOURCE_SECRET),
 				})),
 			);
 		}
-		return serveSource(request, env);
+		return new Response("Not found", { status: 404 });
 	},
 } satisfies ExportedHandler<Env>;
 
